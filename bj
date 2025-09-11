@@ -1,397 +1,161 @@
-#include <bits/stdc++.h>
-using namespace std;
+import random
+import csv
 
-// Blackjack simulation using an approximate ShuffleMaster126 CSM model (16-card-ish buffer behavior)
-// Rules (from user):
-// - 6 decks
-// - Dealer hits soft 17 (H17)
-// - Blackjack pays 3:2
-// - Double down on any two cards
-// - Double after split allowed
-// - Split up to 4 hands (3 resplits -> 4 total)
-// - Resplitting aces allowed
-// - Split aces receive only one card
-// - No surrender
-// - No side bets
+# -------------------- ShuffleMaster126-like CSM --------------------
+class ShuffleMaster126:
+    def __init__(self, decks=6, min_buffer=20, max_slot=30):
+        self.decks = decks
+        self.min_buffer = min_buffer
+        self.max_slot = max_slot
+        self.num_slots = 16
+        self.slots = [[] for _ in range(self.num_slots)]
+        self.deal_queue = []
+        self.init_shoe()
 
-// This is a single-file simulator. It implements:
-// - ShuffleMaster126-like class with muck(card) and dealCard()
-// - Basic strategy (approximate) for hitting/standing/doubling/splitting
-// - Hi-Lo windowed count over the last 'windowSize' cards (configurable)
-// - EV statistics per count bucket
-// - Command-line options similar to original baccarat program
+    def init_shoe(self):
+        self.deal_queue = []
+        self.slots = [[] for _ in range(self.num_slots)]
+        shoe = [r for _ in range(4) for r in range(13) for _ in range(self.decks)]
+        random.shuffle(shoe)
+        self.deal_queue = shoe
 
-// Compile: g++ -O2 -std=c++17 blackjack_csm_sim.cpp -o blackjack_sim
-// Run example: ./blackjack_sim -h 20 -d 30 -w 16 -n 5000000
+    def deal_card(self):
+        if not self.deal_queue:
+            self.refill_slots()
+        if not self.deal_queue:
+            self.init_shoe()
+        return self.deal_queue.pop()
 
-// NOTE: This implementation approximates a continuous shuffle machine by maintaining
-// a pool of "slots" that receive mucked cards and periodically flush back into the
-// deal queue. It is not byte-for-byte identical to any proprietary ShuffleMaster
-// implementation but models the important effect: used cards are reintroduced
-// into the dealt stream after a randomized delay controlled by minBufferDepth and
-// maxCardsPerSlot.
+    def muck(self, card):
+        s = random.randint(0, self.num_slots-1)
+        self.slots[s].append(card)
+        if len(self.slots[s]) >= self.max_slot:
+            self.flush_slot(s)
+        if random.random() < 0.05:
+            pick = random.randint(0, self.num_slots-1)
+            if self.slots[pick]:
+                self.flush_slot_partial(pick)
 
-// -------------------- Utility types --------------------
-using ll = long long;
+    def flush_slot(self, s):
+        moved = self.slots[s][:]
+        self.slots[s] = []
+        random.shuffle(moved)
+        self.deal_queue = moved + self.deal_queue
 
-struct Averager {
-    double sum = 0.0; long long n = 0;
-    void addSample(double v){ sum += v; n++; }
-    double getMean() const { return n? sum / (double)n : 0.0; }
-};
+    def flush_slot_partial(self, s):
+        take = min(random.randint(1, 3), len(self.slots[s]))
+        moved = self.slots[s][:take]
+        self.slots[s] = self.slots[s][take:]
+        random.shuffle(moved)
+        self.deal_queue = moved + self.deal_queue
 
-// -------------------- ShuffleMaster126 (approx) --------------------
-class ShuffleMaster126 {
-public:
-    ShuffleMaster126(int minBufferDepth=20, int maxCardsPerSlot=30, int decks=6)
-    : minBufferDepth(minBufferDepth), maxCardsPerSlot(maxCardsPerSlot), decks(decks)
-    {
-        initShoe();
-    }
+    def refill_slots(self):
+        for _ in range(3):
+            pick = random.randint(0, self.num_slots-1)
+            if self.slots[pick]:
+                self.flush_slot_partial(pick)
 
-    // deal a single card from the front of the deal queue
-    int dealCard() {
-        if(dealQueue.empty()) refillFromSlots();
-        if(dealQueue.empty()) initShoe();
-        int c = dealQueue.back(); dealQueue.pop_back();
-        return c;
-    }
+# -------------------- Blackjack logic --------------------
+def pip_value(rank):
+    return 11 if rank == 12 else 10 if rank >= 9 else rank+2
 
-    // place a card into the CSM muck slots (simulating discard into machine)
-    void muck(int card) {
-        // choose a random slot
-        int s = rng() % numSlots;
-        slots[s].push_back(card);
-        // if slot gets too deep, move some cards to the outgoing reservoir (but with delay)
-        if((int)slots[s].size() >= maxCardsPerSlot) flushSlot(s);
+def hand_value(hand):
+    total = 0
+    aces = 0
+    for r in hand:
+        v = pip_value(r)
+        if v == 11:
+            aces += 1
+        total += v
+    while total > 21 and aces > 0:
+        total -= 10
+        aces -= 1
+    return total, aces > 0
 
-        // occasionally (probabilistically) flush small amounts to keep pipeline moving
-        if((rng()%100) < 5) {
-            int pick = rng()%numSlots;
-            if(!slots[pick].empty()) flushSlotPartial(pick);
-        }
-    }
+def is_blackjack(hand):
+    return len(hand) == 2 and hand_value(hand)[0] == 21
 
-    // Number of cards currently in "buffer" across slots
-    int totalBufferedCards() const {
-        int sum=0; for(auto &v: slots) sum += (int)v.size(); return sum;
-    }
+# -------------------- Hi-Lo counting --------------------
+def hi_lo(rank):
+    v = pip_value(rank)
+    if 2 <= v <= 6: return 1
+    if 7 <= v <= 9: return 0
+    return -1
 
-private:
-    int minBufferDepth;
-    int maxCardsPerSlot;
-    int decks;
+# -------------------- Simulation --------------------
+class BlackjackSimulator:
+    def __init__(self, num_hands=100000, decks=6):
+        self.num_hands = num_hands
+        self.csm = ShuffleMaster126(decks=decks)
+        self.running_history = []
+        self.results = {'win':0,'loss':0,'push':0}
 
-    std::vector<int> dealQueue; // cards available to be dealt (top at back)
-    std::vector<std::vector<int>> slots;
-    int numSlots = 16; // approximate internal slots
+    def draw_card(self, hand):
+        card = self.csm.deal_card()
+        hand.append(card)
+        self.running_history.insert(0, card)
+        if len(self.running_history) > 16:
+            self.running_history.pop()
+        return card
 
-    std::mt19937 rng{std::random_device{}()};
+    def play_hand(self):
+        dealer = [self.draw_card([]), self.draw_card([])]
+        player_hands = [[self.draw_card([]), self.draw_card([])]]
+        split_flags = [False]
+        i = 0
 
-    void initShoe(){
-        dealQueue.clear();
-        slots.clear();
-        slots.resize(numSlots);
-        // create decks: ranks 0..12 mapping to card ranks 2..A -> we'll compress to values 0-12
-        vector<int> shoe;
-        for(int d=0; d<decks; d++){
-            for(int r=0;r<13;r++){
-                for(int s=0;s<4;s++) shoe.push_back(r);
-            }
-        }
-        // shuffle full shoe
-        shuffle(shoe.begin(), shoe.end(), rng);
-        // put into dealQueue
-        dealQueue = shoe;
-        // seed slots with a small number of cards so buffer isn't empty
-        for(int i=0;i<numSlots;i++){
-            int n = rng()%3; // 0..2 cards
-            for(int j=0;j<n;j++){
-                if(!dealQueue.empty()){ slots[i].push_back(dealQueue.back()); dealQueue.pop_back(); }
-            }
-        }
-    }
+        while i < len(player_hands):
+            hand = player_hands[i]
+            # Handle splits
+            while len(hand) == 2 and pip_value(hand[0]) == pip_value(hand[1]) and len(player_hands) < 4:
+                if pip_value(hand[0]) == 11:  # split aces
+                    split_flags[i] = True
+                    break  # only one card
+                new_hand = [hand.pop()]
+                self.draw_card(hand)
+                self.draw_card(new_hand)
+                player_hands.append(new_hand)
+                split_flags.append(False)
+            i += 1
 
-    void flushSlot(int s) {
-        // move entire slot into a temporary reservoir that will be merged (shuffled)
-        vector<int> moved = std::move(slots[s]);
-        slots[s].clear();
-        // mix moved cards into dealQueue in random order
-        shuffle(moved.begin(), moved.end(), rng);
-        for(int c: moved) dealQueue.insert(dealQueue.begin(), c); // insert at front so back is top
-    }
+        # Player action: stand on 17+, hit below (basic strategy simplified)
+        for j, hand in enumerate(player_hands):
+            while True:
+                total, soft = hand_value(hand)
+                if split_flags[j]:
+                    break
+                if total >= 17:
+                    break
+                self.draw_card(hand)
 
-    void flushSlotPartial(int s) {
-        // move a small random number of cards from slot s back into dealQueue
-        int take = 1 + (rng()%3);
-        vector<int> temp;
-        for(int i=0;i<take && !slots[s].empty(); i++){
-            temp.push_back(slots[s].back()); slots[s].pop_back();
-        }
-        shuffle(temp.begin(), temp.end(), rng);
-        for(int c: temp) dealQueue.insert(dealQueue.begin(), c);
-    }
+        # Dealer plays
+        dealer_total, dealer_soft = hand_value(dealer)
+        while dealer_total < 17 or (dealer_total == 17 and dealer_soft):
+            self.draw_card(dealer)
+            dealer_total, dealer_soft = hand_value(dealer)
 
-    void refillFromSlots(){
-        // If we have fewer than minBufferDepth total buffered, we'll move cards from slots into dealQueue
-        int totalBuffered = totalBufferedCards();
-        if(totalBuffered == 0) {
-            // if all slots empty, reinitialize shoe
-            initShoe();
-            return;
-        }
-        // flush a few random slots
-        for(int i=0;i<3;i++){
-            int pick = rng()%numSlots;
-            if(!slots[pick].empty()) flushSlotPartial(pick);
-        }
-    }
-};
+        # Determine outcomes
+        for hand in player_hands:
+            total, _ = hand_value(hand)
+            if total > 21:
+                self.results['loss'] += 1
+            elif dealer_total > 21 or total > dealer_total:
+                self.results['win'] += 1
+            elif total < dealer_total:
+                self.results['loss'] += 1
+            else:
+                self.results['push'] += 1
 
-// -------------------- Blackjack utility --------------------
+        # Muck cards
+        for card in dealer + sum(player_hands, []):
+            self.csm.muck(card)
 
-// convert card rank (0..12) to blackjack pip value
-static inline int pipValue(int rank){
-    int v = rank+2; // rank 0 => 2
-    if(v >= 10) return (rank==12)?11:10; // rank 12 is Ace -> 11 for value
-    return v;
-}
+    def run(self):
+        for _ in range(self.num_hands):
+            self.play_hand()
+        print(self.results)
 
-// returns 1 for Ace, else pip 2..10
-static inline bool isAceRank(int rank){ return rank==12; }
-
-// convert card rank to hi-lo count value
-int hiLo(int rank){
-    int v = rank+2;
-    if(v >= 2 && v <=6) return 1;
-    if(v >=7 && v <=9) return 0;
-    return -1; // tens and aces
-}
-
-struct Hand {
-    vector<int> cards; // store ranks 0..12
-    bool isSplitAces = false; // for rule: only one card allowed
-    void clear(){ cards.clear(); isSplitAces=false; }
-    void push(int r){ cards.push_back(r); }
-    int size() const { return (int)cards.size(); }
-};
-
-// compute best total for hand and whether it's soft
-pair<int,bool> handValue(const Hand &h){
-    int total = 0; int aces=0;
-    for(int r: h.cards){ int v = pipValue(r); if(isAceRank(r)){ aces++; total += 11;} else total += min(v,10); }
-    // reduce aces from 11 to 1 as needed
-    while(total>21 && aces>0){ total -= 10; aces--; }
-    return {total, aces>0};
-}
-
-// Basic strategy approximation for the rules given (6 decks, H17, DAS, double any)
-// Returns action: 0=stand, 1=hit, 2=double(if allowed), 3=split
-int basicStrategy(const Hand &player, int dealerUpRank, bool canDouble, bool canSplit){
-    // convert to useful forms
-    int dealerUp = (dealerUpRank+2);
-    auto [total, soft] = handValue(player);
-    // pairs
-    if(canSplit && player.size()==2 && player.cards[0]==player.cards[1]){
-        int r = player.cards[0]; int pip = r+2;
-        // pair splitting chart (common rules)
-        if(isAceRank(r)) return 3;
-        if(pip==8) return 3;
-        if(pip==10) return 0; // don't split tens
-        if(pip==9){ if(dealerUp>=2 && dealerUp<=6) return 3; if(dealerUp==8 || dealerUp==9) return 3; return 0; }
-        if(pip==7){ if(dealerUp<=7) return 3; return 1; }
-        if(pip==6){ if(dealerUp<=6) return 3; return 1; }
-        if(pip==5) { /* treat as 10 */ }
-        if(pip==4){ if(dealerUp==5 || dealerUp==6) return 3; return 1; }
-        if(pip==3 || pip==2){ if(dealerUp<=7) return 3; return 1; }
-        if(pip==5) { /* don't split 5s: treat as 10 */ }
-    }
-    // soft totals
-    if(soft){
-        if(total>=19) return 0;
-        if(total==18){ if(dealerUp>=9 || dealerUp==1) return 1; return 0; }
-        if(total==17){ if(canDouble && (dealerUp>=3 && dealerUp<=6)) return 2; return 1; }
-        if(total==16 || total==15){ if(canDouble && dealerUp>=4 && dealerUp<=6) return 2; return 1; }
-        if(total==14 || total==13){ if(canDouble && dealerUp>=5 && dealerUp<=6) return 2; return 1; }
-        return 1;
-    }
-    // hard totals
-    if(total>=17) return 0;
-    if(total>=13 && total<=16){ if(dealerUp>=2 && dealerUp<=6) return 0; return 1; }
-    if(total==12){ if(dealerUp>=4 && dealerUp<=6) return 0; return 1; }
-    if(total==11){ if(canDouble) return 2; return 1; }
-    if(total==10){ if(canDouble && dealerUp<=9) return 2; return 1; }
-    if(total==9){ if(canDouble && dealerUp>=3 && dealerUp<=6) return 2; return 1; }
-    // 8 or less
-    if(total<=8) return 1;
-    return 1;
-}
-
-// Dealer play: hits soft 17 (H17)
-void playDealer(Hand &dealer, ShuffleMaster126 &csm){
-    while(true){ auto [val, soft]=handValue(dealer); if(val>21) break; if(val<17) { dealer.push(csm.dealCard()); continue; } if(val>17) break; // val==17
-        // val==17
-        if(soft) { // soft 17 -> hit under H17 rules
-            dealer.push(csm.dealCard()); continue;
-        } else break;
-    }
-}
-
-// play one player hand according to strategy. Supports splitting up to given limit.
-// returns net outcome for that original bet (1.0 unit) including doubles, blackjacks pay 1.5
-
-double playOneRound(ShuffleMaster126 &csm, vector<int> &history, int windowSize){
-    // initial deal
-    Hand dealer; Hand player;
-    player.push(csm.dealCard()); dealer.push(csm.dealCard()); player.push(csm.dealCard()); dealer.push(csm.dealCard());
-    // update history
-    historyPushMany(history, windowSize, {player.cards[0], dealer.cards[0], player.cards[1], dealer.cards[1]});
-
-    // check blackjacks
-    bool playerBJ = false, dealerBJ = false;
-    if(handValue(player).first==21 && player.size()==2) playerBJ = true;
-    if(handValue(dealer).first==21 && dealer.size()==2) dealerBJ = true;
-    if(playerBJ || dealerBJ){
-        if(playerBJ && !dealerBJ) return 1.5; // player blackjack wins 3:2
-        if(playerBJ && dealerBJ) return 0.0; // push
-        if(!playerBJ && dealerBJ) return -1.0; // player loses
-    }
-
-    // we'll manage multiple hands due to splits
-    struct ActiveHand{ Hand h; bool doubled=false; bool stood=false; bool isSplitAces=false; };
-    vector<ActiveHand> active;
-    ActiveHand first; first.h = player; first.isSplitAces=false; active.push_back(first);
-
-    double net = 0.0;
-    int dealerUpRank = dealer.cards[0];
-
-    size_t idx = 0;
-    while(idx < active.size()){
-        auto &ah = active[idx];
-        // if this hand is from split aces and only one card allowed, auto-stand
-        if(ah.isSplitAces){ ah.stood=true; idx++; continue; }
-
-        // allow doubling if exactly two cards and not already doubled
-        bool canDouble = (ah.h.size()==2);
-        bool canSplit = (ah.h.size()==2 && (int)active.size() < 4);
-
-        int act = basicStrategy(ah.h, dealerUpRank, canDouble, canSplit);
-        if(act==3 && canSplit){
-            // split
-            int r0 = ah.h.cards[0]; int r1 = ah.h.cards[1];
-            // create two hands, move one card to new hand
-            Hand h1, h2; h1.push(r0); h2.push(r1);
-            // draw one card for each hand
-            h1.push(csm.dealCard()); historyPush(history, windowSize, h1.cards.back());
-            h2.push(csm.dealCard()); historyPush(history, windowSize, h2.cards.back());
-            ActiveHand nh1{h1,false,false, isAceRank(r0)};
-            ActiveHand nh2{h2,false,false, isAceRank(r1)};
-            // replace current with nh1 and push nh2
-            ah.h = nh1.h; ah.isSplitAces = nh1.isSplitAces;
-            active.insert(active.begin()+idx+1, nh2);
-            // do NOT advance idx so we process the split hand next (or current depending)
-            continue;
-        }
-        if(act==2 && canDouble){
-            // double: take one card then stand
-            ah.h.push_back(csm.dealCard()); historyPush(history, windowSize, ah.h.back());
-            ah.doubled = true; ah.stood = true; idx++; continue;
-        }
-        if(act==1){ // hit
-            ah.h.push_back(csm.dealCard()); historyPush(history, windowSize, ah.h.back());
-            // if busted immediately, mark stood
-            if(handValue(ah.h).first>21) { ah.stood=true; idx++; continue; }
-            // else continue hitting by staying at same idx
-            continue;
-        }
-        if(act==0){ // stand
-            ah.stood=true; idx++; continue;
-        }
-    }
-
-    // now play dealer
-    playDealer(dealer, csm);
-    historyPush(history, windowSize, dealer.cards.begin()+2, dealer.cards.end());
-    auto [dval, dsoft] = handValue(dealer);
-
-    // evaluate each active hand against dealer
-    for(auto &ah: active){
-        double bet = ah.doubled? 2.0 : 1.0;
-        int pval = handValue(ah.h).first;
-        if(pval>21){ net -= bet; continue; }
-        if(dval>21){ net += bet; continue; }
-        if(pval > dval) net += bet; else if(pval < dval) net -= bet; else net += 0.0;
-    }
-    return net;
-}
-
-// helpers to push to history ring buffer
-void historyPush(vector<int> &history, int windowSize, int card){
-    if((int)history.size() < windowSize) history.insert(history.begin(), card);
-    else { history.pop_back(); history.insert(history.begin(), card); }
-}
-void historyPushMany(vector<int> &history, int windowSize, const initializer_list<int> &cards){
-    for(int c: cards) historyPush(history, windowSize, c);
-}
-template<typename Iter>
-void historyPush(vector<int> &history, int windowSize, Iter begin, Iter end){
-    for(auto it=begin; it!=end; ++it) historyPush(history, windowSize, *it);
-}
-
-int windowCount(const vector<int> &history, int windowSize){
-    int s=0; for(int i=0;i<min((int)history.size(), windowSize); i++) s += hiLo(history[i]); return s;
-}
-
-// -------------------- Main --------------------
-
-void usage(){
-    printf("blackjack_sim [-m minBufferDepth] [-d maxCardsPerSlot] [-w windowSize] [-n hands] [-v verbose]\n");
-}
-
-int main(int argc, char **argv){
-    int minBufferDepth=20, maxCardsPerSlot=30, windowSize=16; long long handsTarget = 1000000; bool verbose=false;
-    int c;
-    while((c = getopt(argc, argv, "m:d:w:n:v")) != -1){
-        switch(c){
-            case 'm': minBufferDepth=atoi(optarg); break;
-            case 'd': maxCardsPerSlot=atoi(optarg); break;
-            case 'w': windowSize=atoi(optarg); break;
-            case 'n': handsTarget=atoll(optarg); break;
-            case 'v': verbose=true; break;
-            default: usage(); return 1;
-        }
-    }
-
-    printf("Using approximate ShuffleMaster126 CSM model (minBufferDepth=%d, maxCardsPerSlot=%d), windowSize=%d, hands=%lld\n", minBufferDepth, maxCardsPerSlot, windowSize, handsTarget);
-    ShuffleMaster126 csm(minBufferDepth,maxCardsPerSlot,6);
-
-    // history as most-recent-first vector
-    vector<int> history;
-    // stats per count
-    map<int,Averager> stats;
-
-    long long hands=0;
-    double net=0.0;
-    const long long reportEvery = max(100000LL, handsTarget/10);
-
-    while(hands < handsTarget){
-        double outcome = playOneRound(csm, history, windowSize);
-        // compute current windowed Hi-Lo count
-        int cnt = windowCount(history, windowSize);
-        stats[cnt].addSample(outcome);
-        net += outcome;
-        hands++;
-        if(hands % reportEvery == 0){
-            printf("hands: %lld, EV per hand: %+8.6f\n", hands, net/(double)hands);
-            if(verbose){
-                printf("count -> EV\n");
-                for(auto &p: stats){ if(p.second.n>0) printf("%+3d : %+8.6f (n=%lld)\n", p.first, p.second.getMean(), p.second.n); }
-            }
-        }
-    }
-    // final summary
-    printf("Done. hands=%lld, overall EV per hand: %+8.6f\n", hands, net/(double)hands);
-    printf("Per-count EV (counts observed):\n");
-    for(auto &p: stats){ if(p.second.n>0) printf("%+3d : %+8.6f (n=%lld)\n", p.first, p.second.getMean(), p.second.n); }
-    return 0;
-}
+# -------------------- Run simulation --------------------
+if __name__ == '__main__':
+    sim = BlackjackSimulator(num_hands=10000)
+    sim.run()
